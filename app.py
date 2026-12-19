@@ -8,7 +8,7 @@ import streamlit as st
 
 
 st.set_page_config(
-    page_title="Credgenics | Omnichannel Collections Funnel & Channel-ROI",
+    page_title="Omnichannel Collections Funnel & Channel-ROI",
     page_icon="📊",
     layout="wide",
 )
