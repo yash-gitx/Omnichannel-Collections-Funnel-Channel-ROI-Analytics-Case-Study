@@ -1,13 +1,10 @@
 import os
 import sqlite3
-import tempfile
 import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
-
-from generate_data import build_dataset, DPD_BUCKETS, CHANNEL_COSTS
 
 
 st.set_page_config(
@@ -15,6 +12,26 @@ st.set_page_config(
     page_icon="📊",
     layout="wide",
 )
+
+# Constants previously imported from generate_data.py
+DPD_BUCKETS = ["Pre-due", "1-30 DPD", "31-60 DPD", "61-90 DPD", "90+ NPA"]
+
+CHANNEL_COSTS = {
+    "Email": 0.10,
+    "SMS": 0.25,
+    "WhatsApp": 0.85,
+    "IVR": 1.50,
+    "AI Voicebot": 4.50,
+    "Telecalling": 22.00,
+    "Field Visit": 350.00,
+}
+
+# Paths relative to app.py (safe for local Windows & Streamlit Cloud)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(BASE_DIR, "data")
+DB_PATH = os.path.join(DATA_DIR, "collections.db")
+BORROWERS_CSV = os.path.join(DATA_DIR, "borrowers.csv")
+TOUCHPOINTS_CSV = os.path.join(DATA_DIR, "touchpoints.csv")
 
 # Subtle custom styling for clean SaaS metric cards
 st.markdown(
@@ -35,31 +52,52 @@ st.markdown(
 )
 
 
-def get_db_path() -> str:
-    local_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "collections.db")
+@st.cache_data(show_spinner="Loading collections dataset from data/ folder...")
+def load_data():
+    """Load directly from data/collections.db, or fall back to CSVs in data/."""
+    if os.path.exists(DB_PATH):
+        conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+        try:
+            borrowers = pd.read_sql_query("SELECT * FROM borrowers", conn)
+            touchpoints = pd.read_sql_query("SELECT * FROM touchpoints", conn)
+        finally:
+            conn.close()
+        return borrowers, touchpoints, "SQLite (data/collections.db)"
+
+    if os.path.exists(BORROWERS_CSV) and os.path.exists(TOUCHPOINTS_CSV):
+        borrowers = pd.read_csv(BORROWERS_CSV)
+        touchpoints = pd.read_csv(TOUCHPOINTS_CSV)
+        return borrowers, touchpoints, "CSV (data/borrowers.csv & data/touchpoints.csv)"
+
+    return None, None, None
+
+
+def run_readonly_sql(query: str, borrowers_df: pd.DataFrame, touchpoints_df: pd.DataFrame) -> pd.DataFrame:
+    """Execute read-only SQL against data/collections.db, or in-memory SQLite if loaded from CSVs."""
+    if os.path.exists(DB_PATH):
+        conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+        try:
+            return pd.read_sql_query(query, conn)
+        finally:
+            conn.close()
+
+    conn = sqlite3.connect(":memory:")
     try:
-        os.makedirs(os.path.dirname(local_path), exist_ok=True)
-        test_file = os.path.join(os.path.dirname(local_path), ".write_test")
-        with open(test_file, "w") as f:
-            f.write("ok")
-        os.remove(test_file)
-        return local_path
-    except OSError:
-        return os.path.join(tempfile.gettempdir(), "collections.db")
+        borrowers_df.to_sql("borrowers", conn, index=False)
+        touchpoints_df.to_sql("touchpoints", conn, index=False)
+        return pd.read_sql_query(query, conn)
+    finally:
+        conn.close()
 
 
-@st.cache_data(show_spinner="Synthesizing 5,000 borrower accounts & omnichannel touchpoints...")
-def load_data(db_path: str):
-    if not os.path.exists(db_path):
-        build_dataset(db_path=db_path, export_csv=False, seed=42)
-    with sqlite3.connect(db_path) as conn:
-        borrowers = pd.read_sql_query("SELECT * FROM borrowers", conn)
-        touchpoints = pd.read_sql_query("SELECT * FROM touchpoints", conn)
-    return borrowers, touchpoints
+borrowers_df, touchpoints_df, data_source = load_data()
 
-
-db_path = get_db_path()
-borrowers_df, touchpoints_df = load_data(db_path)
+if borrowers_df is None or touchpoints_df is None:
+    st.error(
+        "Dataset not found in the `data/` folder. Please place either `data/collections.db` "
+        "or both `data/borrowers.csv` and `data/touchpoints.csv` inside the `data/` directory."
+    )
+    st.stop()
 
 # Merge borrower attributes onto touchpoints for cross-filtering
 merged_df = touchpoints_df.merge(
@@ -83,7 +121,7 @@ merged_df = touchpoints_df.merge(
 # SIDEBAR FILTERS
 # =============================================================================
 st.sidebar.title("Collections Filters")
-st.sidebar.caption("Slice portfolio performance across lender, product, DPD stage, and channel.")
+st.sidebar.caption(f"Source: {data_source}")
 
 sel_lenders = st.sidebar.multiselect(
     "Lender Type",
@@ -129,7 +167,7 @@ f_tp = merged_df[
 st.title("Omnichannel Collections Funnel & Channel-ROI Analytics")
 st.caption(
     "Product Analytics Case Study modeled on Indian Bank / NBFC Debt Collections SaaS (Credgenics) | "
-    "5,000 Borrower Accounts | 90-Day Resolution Cycle"
+    f"{len(borrowers_df):,} Borrower Accounts | 90-Day Resolution Cycle"
 )
 
 if f_borrowers.empty or f_tp.empty:
@@ -336,7 +374,6 @@ with tab2:
 
     direct_cost_savings = shifted_touches * (CHANNEL_COSTS["Telecalling"] - CHANNEL_COSTS["WhatsApp"])
     recovery_delta = shifted_touches * (wa_rec_per_touch - tc_rec_per_touch)
-    net_impact = direct_cost_savings + recovery_delta
     annualized_savings = direct_cost_savings * 4  # 90-day cycle -> annualized
 
     s1, s2, s3, s4 = st.columns(4)
@@ -535,7 +572,7 @@ with tab5:
     st.dataframe(recs.sort_values("RICE Score", ascending=False), use_container_width=True, hide_index=True)
 
     st.divider()
-    st.subheader("Live SQL Explorer (Runs Directly on SQLite `collections.db`)")
+    st.subheader("Live SQL Explorer")
     preset_queries = {
         "Channel Funnel & ROI Summary": """
 SELECT
@@ -578,10 +615,10 @@ ORDER BY breach_count DESC;
     sql_input = st.text_area("SQL Query", value=preset_queries[selected_q], height=170)
 
     if st.button("Run SQL Query", type="primary"):
-        if sql_input.strip().lower().startswith("select") or sql_input.strip().lower().startswith("with"):
+        clean_sql = sql_input.strip().lower()
+        if clean_sql.startswith("select") or clean_sql.startswith("with"):
             try:
-                with sqlite3.connect(db_path) as conn:
-                    res_df = pd.read_sql_query(sql_input, conn)
+                res_df = run_readonly_sql(sql_input, borrowers_df, touchpoints_df)
                 st.dataframe(res_df, use_container_width=True, hide_index=True)
             except Exception as e:
                 st.error(f"SQL Error: {e}")
